@@ -147,6 +147,17 @@ async function ensureSystemFieldsField(services: any, getSchema: () => Promise<a
 	}
 }
 
+/** In a transaction Postgres aborts everything after a failed query, so a missing column is checked first. */
+async function readStoredField(db: any, field: string): Promise<unknown> {
+	try {
+		if (db.isTransaction && !(await db.schema.hasColumn('directus_settings', field))) return null;
+		const row = await db('directus_settings').select(field).first();
+		return row?.[field] ?? null;
+	} catch {
+		return null;
+	}
+}
+
 function getSettingsRows(payload: unknown): Record<string, any>[] | null {
 	if (Array.isArray(payload)) return payload;
 	if (payload && typeof payload === 'object' && Array.isArray((payload as any).data)) {
@@ -163,14 +174,15 @@ function getSettingsRows(payload: unknown): Record<string, any>[] | null {
 
 async function readCollectionSchemaFields(
 	services: any,
-	getSchema: () => Promise<any>,
+	schema: any,
+	db: any,
 	collection: 'directus_files' | 'directus_users',
 ): Promise<SchemaFieldInfo[]> {
 	try {
-		const schema = await getSchema();
 		const { FieldsService } = services;
 		const fieldsService = new FieldsService({
 			schema,
+			knex: db,
 			accountability: { admin: true },
 		});
 		const rows = await fieldsService.readAll(collection);
@@ -225,28 +237,30 @@ export default defineHook(({ filter, init, action }, { services, database, getSc
 			return payload;
 		}
 
+		// Internal reads have no accountability (requests always do), e.g. the snapshot for a revision.
+		// They need the stored value: a revision of a filtered one would lose the rules when reverted.
+		if (!accountability) return payload;
+
 		const rows = getSettingsRows(payload);
 		if (!rows?.length) return payload;
 
-		const access = await resolveUserAccessContext(database, accountability);
+		// Reads inside a transaction must use its connection; on SQLite there is no other one.
+		const db = context?.database ?? database;
+
+		const access = await resolveUserAccessContext(db, accountability);
 
 		// Always resolve from DB — non-admins often lack read permission on the custom field,
 		// so the payload value may be missing even when config exists.
-		let stored: unknown = null;
-		try {
-			const dbRow = await database('directus_settings').select(SYSTEM_FIELDS_FIELD).first();
-			stored = dbRow?.[SYSTEM_FIELDS_FIELD];
-		} catch {
-			stored = null;
-		}
+		const stored = await readStoredField(db, SYSTEM_FIELDS_FIELD);
 
 		const config = normalizeConfig(stored);
 		const filesLayout = resolveLayout(config, 'directus_files', access);
 		const usersLayout = resolveLayout(config, 'directus_users', access);
 
+		const schema = context?.schema ?? (await getSchema());
 		const [filesSchema, usersSchema] = await Promise.all([
-			filesLayout ? readCollectionSchemaFields(services, getSchema, 'directus_files') : Promise.resolve([]),
-			usersLayout ? readCollectionSchemaFields(services, getSchema, 'directus_users') : Promise.resolve([]),
+			filesLayout ? readCollectionSchemaFields(services, schema, db, 'directus_files') : Promise.resolve([]),
+			usersLayout ? readCollectionSchemaFields(services, schema, db, 'directus_users') : Promise.resolve([]),
 		]);
 
 		const appliedFiles = appliedLayoutFields('directus_files', filesLayout, filesSchema);
